@@ -1,0 +1,151 @@
+"""Ask route - handles text-to-SQL queries."""
+import logging
+from typing import Any, Dict, List, Optional
+
+import pandas as pd
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.database import get_db
+from app.models import ColumnCatalog
+from app.schemas import QuestionRequest, QueryResponse
+from app.ml import sql_guard
+from app.text2sql import generate_sql, compute_trust_score
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+@router.post("", response_model=QueryResponse)
+async def ask_question(
+    request: QuestionRequest,
+    session: AsyncSession = Depends(get_db),
+):
+    """Ask a natural language question about the data.
+
+    Pipeline:
+    1. Get column catalog for the table
+    2. Generate SQL (Ollama LLM with deterministic fallback)
+    3. Validate SQL with sqlglot guard
+    4. Execute on read-only connection
+    5. Compute trust score from column quality
+    6. Return results
+    """
+    question = request.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty")
+
+    # Determine table name
+    table_name = request.table_name
+    if not table_name:
+        # Get the most recent table
+        result = await session.execute(
+            text("SELECT table_name FROM ingest_batches ORDER BY id DESC LIMIT 1")
+        )
+        row = result.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="No ingested tables found")
+        table_name = row[0]
+
+    # Step 1: Get column catalog
+    result = await session.execute(
+        text("""
+            SELECT column_name, dtype, null_rate, quality_score, quality_reasons
+            FROM column_catalog WHERE table_name = :t
+            ORDER BY id
+        """),
+        {"t": table_name}
+    )
+    columns = [dict(row._mapping) for row in result.fetchall()]
+    if not columns:
+        raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found")
+
+    # Step 2: Generate SQL
+    try:
+        sql, used_llm = generate_sql(
+            question=question,
+            table_name=table_name,
+            columns=columns,
+            use_llm=True,
+        )
+    except Exception as e:
+        logger.error("SQL generation failed: %s", e)
+        raise HTTPException(status_code=500, detail=f"SQL generation failed: {str(e)}")
+
+    # Step 3: Validate SQL with guard
+    allowed_tables = {table_name.lower()}
+    allowed_columns = {
+        table_name.lower(): {c["column_name"].lower() for c in columns}
+    }
+
+    try:
+        sanitized_sql, columns_used = sql_guard.validate_sql(
+            sql=sql,
+            allowed_tables=allowed_tables,
+            allowed_columns=allowed_columns,
+        )
+    except sql_guard.SQLGuardError as e:
+        # Try once more with error feedback (retry)
+        logger.warning("SQL guard rejected: %s. Retrying...", e)
+        try:
+            # Regenerate with error context
+            retry_sql, _ = generate_sql(
+                question=f"{question}\n\nPrevious SQL was rejected: {e}. Please fix and regenerate.",
+                table_name=table_name,
+                columns=columns,
+                use_llm=True,
+            )
+            sanitized_sql, columns_used = sql_guard.validate_sql(
+                sql=retry_sql,
+                allowed_tables=allowed_tables,
+                allowed_columns=allowed_columns,
+            )
+        except sql_guard.SQLGuardError as e2:
+            raise HTTPException(status_code=400, detail=f"SQL validation failed: {str(e2)}")
+        except Exception as e2:
+            raise HTTPException(status_code=500, detail=f"SQL retry failed: {str(e2)}")
+
+    # Step 4: Execute on read-only connection
+    try:
+        result = await session.execute(text(sanitized_sql))
+        rows = result.fetchall()
+        column_keys = list(result.keys())
+
+        answer = [dict(zip(column_keys, row)) for row in rows]
+
+        # Convert non-JSON-serializable types
+        for row_dict in answer:
+            for key, value in row_dict.items():
+                if hasattr(value, 'isoformat'):  # datetime/date
+                    row_dict[key] = value.isoformat()
+
+    except Exception as e:
+        logger.error("Query execution failed: %s", e)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Query execution failed: {str(e)}",
+        )
+
+    # Step 5: Compute trust score
+    trust_score, trust_level, warnings = compute_trust_score(columns_used, columns)
+
+    # Step 6: Add warnings for null rates
+    for col in columns_used:
+        for catalog_col in columns:
+            if catalog_col["column_name"].lower() == col.lower():
+                if catalog_col.get("null_rate", 0) > 0.3:
+                    warnings.append(f"Column '{col}' has high null rate ({catalog_col['null_rate']:.0%})")
+
+    return QueryResponse(
+        question=question,
+        sql=sanitized_sql,
+        answer=answer,
+        row_count=len(answer),
+        trust_score=trust_score,
+        trust_level=trust_level,
+        warnings=warnings,
+        columns_used=columns_used,
+    )
