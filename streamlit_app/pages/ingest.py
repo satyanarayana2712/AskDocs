@@ -1,4 +1,5 @@
 """Streamlit page: Data Ingestion & Quality Dashboard."""
+import os
 import streamlit as st
 import pandas as pd
 import requests
@@ -6,7 +7,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 from datetime import datetime
 
-API_BASE = "http://localhost:8000"
+API_BASE = os.getenv("API_BASE", "http://localhost:8000")
 
 
 def show():
@@ -34,7 +35,7 @@ def show():
                     if table_name:
                         data["table_name"] = table_name
 
-                    response = requests.post(f"{API_BASE}/ingest/", files=files, data=data, timeout=120)
+                    response = requests.post(f"{API_BASE}/ingest", files=files, data=data, timeout=120)
 
                     if response.status_code == 200:
                         result = response.json()

@@ -62,18 +62,43 @@ class SQLGuard:
         if not isinstance(parsed, exp.Select):
             raise SQLGuardError("Only SELECT statements are allowed")
 
-        # Check for forbidden keywords in raw SQL
-        sql_upper = sql_clean.upper()
-        for keyword in self.FORBIDDEN_KEYWORDS:
-            # Match whole words
-            if re.search(rf"\b{keyword}\b", sql_upper):
-                raise SQLGuardError(f"Forbidden keyword '{keyword}' detected in SQL")
+        # Check for forbidden DML/DDL AST nodes (even inside CTEs/subqueries)
+        forbidden_nodes = tuple(
+            cls for cls in (
+                getattr(exp, name, None)
+                for name in ("Insert", "Update", "Delete", "Drop", "Create", "Alter", "Merge", "Command", "Copy", "TruncateTable")
+            )
+            if cls is not None
+        )
+        for node in parsed.walk():
+            if isinstance(node, forbidden_nodes):
+                raise SQLGuardError(f"Forbidden SQL operation '{type(node).__name__}' detected")
+
+        # Collect CTE names and table aliases so they aren't rejected as unknown tables
+        cte_names = {
+            cte.alias_or_name.lower()
+            for cte in parsed.find_all(exp.CTE)
+            if cte.alias_or_name
+        }
+        table_aliases = {
+            tbl.alias.lower(): tbl.name.lower()
+            for tbl in parsed.find_all(exp.Table)
+            if tbl.alias and tbl.name
+        }
 
         # Extract and validate tables
         tables = self._extract_tables(parsed)
         for table in tables:
-            if table.lower() not in self.allowed_tables:
+            t_lower = table.lower()
+            if t_lower not in self.allowed_tables and t_lower not in cte_names:
                 raise SQLGuardError(f"Table '{table}' is not in the allowed schema")
+
+        # Collect SELECT output aliases (e.g., SUM(sales) AS total_sales) so ORDER BY / GROUP BY alias works
+        select_aliases = {
+            alias.alias.lower()
+            for alias in parsed.find_all(exp.Alias)
+            if alias.alias
+        }
 
         # Extract and validate columns
         columns = self._extract_columns(parsed)
@@ -81,18 +106,23 @@ class SQLGuard:
             parts = table_col.split(".")
             if len(parts) == 2:
                 table_name, col_name = parts[0].lower(), parts[1].lower()
-                if table_name in self.allowed_columns:
-                    if col_name not in self.allowed_columns[table_name]:
+                resolved_table = table_aliases.get(table_name, table_name)
+                if resolved_table in cte_names:
+                    continue
+                if resolved_table in self.allowed_columns:
+                    if col_name != "*" and col_name not in self.allowed_columns[resolved_table]:
                         raise SQLGuardError(
                             f"Column '{col_name}' not found in table '{table_name}'"
                         )
             elif len(parts) == 1:
                 col_name = parts[0].lower()
+                if col_name == "*" or col_name in select_aliases:
+                    continue
                 # Check against all allowed columns
                 all_columns = set()
                 for cols in self.allowed_columns.values():
                     all_columns.update(cols)
-                if col_name not in all_columns and col_name != "*":
+                if col_name not in all_columns:
                     raise SQLGuardError(f"Column '{col_name}' is not in the allowed schema")
 
         # Ensure LIMIT is present (add if missing)
@@ -122,11 +152,8 @@ class SQLGuard:
         return columns
 
     def _ensure_limit(self, parsed: exp.Select) -> str:
-        """Ensure the query has a LIMIT clause."""
-        # Check if LIMIT already exists
-        has_limit = any(isinstance(node, exp.Limit) for node in parsed.walk())
-
-        if not has_limit:
+        """Ensure the outer query has a LIMIT clause."""
+        if parsed.args.get("limit") is None:
             parsed = parsed.limit(100)
 
         return parsed.sql(dialect="postgres")

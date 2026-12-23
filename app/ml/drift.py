@@ -158,14 +158,15 @@ def detect_drift(
 
         # 3. Distribution shift (KS test for numerics)
         if current_profile.get("dtype") in ("integer", "float") and baseline_profile.get("dtype") in ("integer", "float"):
-            drifted, p_value, error = ks_test_distribution(current_df[col], pd.Series([]), alpha=0.05)
-            # Note: we need baseline series for proper KS; here we use profile stats approximation
-            details["ks_p_value"] = p_value if not error else None
-            if error:
-                reasons.append(f"KS test error: {error}")
-            elif drifted:
-                drift_detected = True
-                reasons.append(f"Distribution shift detected (KS p={p_value:.4f})")
+            baseline_sample = baseline_profile.get("numeric_sample") or []
+            if len(baseline_sample) >= 10:
+                drifted, p_value, error = ks_test_distribution(
+                    current_df[col], pd.Series(baseline_sample), alpha=0.05
+                )
+                details["ks_p_value"] = p_value if not error else None
+                if drifted:
+                    drift_detected = True
+                    reasons.append(f"Distribution shift detected (KS p={p_value:.4f})")
 
         details["drift"] = drift_detected
         details["reasons"] = reasons

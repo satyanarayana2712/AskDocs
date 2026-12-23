@@ -54,8 +54,8 @@ class ColumnCatalogResponse(BaseModel):
     null_rate: float
     mean: Optional[float] = None
     std: Optional[float] = None
-    min_val: Optional[float] = None
-    max_val: Optional[float] = None
+    min_val: Optional[str] = None
+    max_val: Optional[str] = None
     quality_score: int
     quality_reasons: Optional[Dict[str, Any]] = None
 

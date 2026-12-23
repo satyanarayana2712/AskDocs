@@ -1,14 +1,14 @@
 """Streamlit page: Ask (Text-to-SQL Query)."""
+import os
 import streamlit as st
 import pandas as pd
 import requests
 
-API_BASE = "http://localhost:8000"
-
+API_BASE = os.getenv("API_BASE", "http://localhost:8000")
 
 def show():
-    st.title("💬 Ask (Text-to-SQL)")
-    st.markdown("Ask questions about your data in plain English. AskDoc generates SQL and returns results with a trust score.")
+    st.title("🤖 AskDoc — Natural Language Query")
+    st.markdown("Ask questions about your data in plain English. The AI will securely generate and execute read-only SQL.")
 
     # Get available tables
     try:
@@ -54,7 +54,7 @@ def show():
         with st.spinner("Generating SQL and querying..."):
             try:
                 response = requests.post(
-                    f"{API_BASE}/ask/",
+                    f"{API_BASE}/ask",
                     json={"question": question, "table_name": selected_table},
                     timeout=120,
                 )

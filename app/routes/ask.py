@@ -1,15 +1,16 @@
 """Ask route - handles text-to-SQL queries."""
+import decimal
 import logging
-from typing import Any, Dict, List, Optional
+import math
+import uuid
+from typing import Any, Dict, List
 
-import pandas as pd
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.database import get_db
-from app.models import ColumnCatalog
 from app.schemas import QuestionRequest, QueryResponse
 from app.ml import sql_guard
 from app.text2sql import generate_sql, compute_trust_score
@@ -17,6 +18,24 @@ from app.text2sql import generate_sql, compute_trust_score
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _serialize_cell(value: Any) -> Any:
+    """Convert database cell values into JSON-serializable Python primitives."""
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if isinstance(value, decimal.Decimal):
+        f = float(value)
+        return None if (math.isnan(f) or math.isinf(f)) else f
+    if isinstance(value, float):
+        return None if (math.isnan(value) or math.isinf(value)) else value
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", errors="replace")
+    return value
 
 
 @router.post("", response_model=QueryResponse)
@@ -27,10 +46,10 @@ async def ask_question(
     """Ask a natural language question about the data.
 
     Pipeline:
-    1. Get column catalog for the table
+    1. Get column catalog for the table (latest batch)
     2. Generate SQL (Ollama LLM with deterministic fallback)
     3. Validate SQL with sqlglot guard
-    4. Execute on read-only connection
+    4. Execute on read-only transaction with timeout
     5. Compute trust score from column quality
     6. Return results
     """
@@ -41,7 +60,6 @@ async def ask_question(
     # Determine table name
     table_name = request.table_name
     if not table_name:
-        # Get the most recent table
         result = await session.execute(
             text("SELECT table_name FROM ingest_batches ORDER BY id DESC LIMIT 1")
         )
@@ -50,14 +68,19 @@ async def ask_question(
             raise HTTPException(status_code=404, detail="No ingested tables found")
         table_name = row[0]
 
-    # Step 1: Get column catalog
+    # Step 1: Get latest column catalog for this table
     result = await session.execute(
         text("""
-            SELECT column_name, dtype, null_rate, quality_score, quality_reasons
-            FROM column_catalog WHERE table_name = :t
+            SELECT column_name, dtype, description, null_rate, min_val, max_val,
+                   sample_values, quality_score, quality_reasons
+            FROM column_catalog
+            WHERE table_name = :t
+              AND batch_id = (
+                  SELECT MAX(batch_id) FROM column_catalog WHERE table_name = :t
+              )
             ORDER BY id
         """),
-        {"t": table_name}
+        {"t": table_name},
     )
     columns = [dict(row._mapping) for row in result.fetchall()]
     if not columns:
@@ -77,9 +100,9 @@ async def ask_question(
 
     # Step 3: Validate SQL with guard
     allowed_tables = {table_name.lower()}
-    allowed_columns = {
-        table_name.lower(): {c["column_name"].lower() for c in columns}
-    }
+    col_set = {c["column_name"].lower() for c in columns}
+    col_set.add("id" if "id" not in col_set else "_askdoc_row_id")
+    allowed_columns = {table_name.lower(): col_set}
 
     try:
         sanitized_sql, columns_used = sql_guard.validate_sql(
@@ -88,10 +111,8 @@ async def ask_question(
             allowed_columns=allowed_columns,
         )
     except sql_guard.SQLGuardError as e:
-        # Try once more with error feedback (retry)
         logger.warning("SQL guard rejected: %s. Retrying...", e)
         try:
-            # Regenerate with error context
             retry_sql, _ = generate_sql(
                 question=f"{question}\n\nPrevious SQL was rejected: {e}. Please fix and regenerate.",
                 table_name=table_name,
@@ -108,20 +129,19 @@ async def ask_question(
         except Exception as e2:
             raise HTTPException(status_code=500, detail=f"SQL retry failed: {str(e2)}")
 
-    # Step 4: Execute on read-only connection
+    # Step 4: Execute on read-only transaction with statement timeout
     try:
+        timeout_ms = int(settings.QUERY_TIMEOUT) * 1000
+        await session.execute(text("SET LOCAL TRANSACTION READ ONLY"))
+        await session.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
         result = await session.execute(text(sanitized_sql))
         rows = result.fetchall()
         column_keys = list(result.keys())
 
-        answer = [dict(zip(column_keys, row)) for row in rows]
-
-        # Convert non-JSON-serializable types
-        for row_dict in answer:
-            for key, value in row_dict.items():
-                if hasattr(value, 'isoformat'):  # datetime/date
-                    row_dict[key] = value.isoformat()
-
+        answer = [
+            {key: _serialize_cell(val) for key, val in zip(column_keys, row)}
+            for row in rows
+        ]
     except Exception as e:
         logger.error("Query execution failed: %s", e)
         raise HTTPException(

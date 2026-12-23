@@ -86,8 +86,8 @@ class ColumnCatalog(Base):
     null_rate: Mapped[float] = mapped_column(Float, default=0.0)
     mean: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     std: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    min_val: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    max_val: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    min_val: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    max_val: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     unique_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     sample_values: Mapped[Optional[List[Any]]] = mapped_column(JSONB, nullable=True)
 
