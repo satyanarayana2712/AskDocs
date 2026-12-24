@@ -87,14 +87,31 @@ async def ask_question(
     if not columns:
         raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found")
 
-    # Step 2: Generate SQL in a worker thread so the async event loop (and /health) stay responsive
+    # End the catalog read transaction before calling an external LLM
+    await session.commit()
+
+    # Step 2: Generate SQL in a worker thread with a hard cap so /ask never hangs
+    llm_call_timeout = max(settings.GEMINI_TIMEOUT, settings.OLLAMA_TIMEOUT if not settings.is_cloud_environment else settings.GEMINI_TIMEOUT) + 5
+    logger.info("POST /ask table=%s provider=%s cols=%d", table_name, settings.active_llm_provider, len(columns))
     try:
-        sql, used_llm = await asyncio.to_thread(
-            generate_sql,
+        sql, used_llm = await asyncio.wait_for(
+            asyncio.to_thread(
+                generate_sql,
+                question=question,
+                table_name=table_name,
+                columns=columns,
+                use_llm=True,
+            ),
+            timeout=llm_call_timeout,
+        )
+        logger.info("SQL generated (used_llm=%s): %s", used_llm, sql)
+    except asyncio.TimeoutError:
+        logger.warning("LLM call exceeded %ss; using deterministic fallback", llm_call_timeout)
+        sql, used_llm = generate_sql(
             question=question,
             table_name=table_name,
             columns=columns,
-            use_llm=True,
+            use_llm=False,
         )
     except Exception as e:
         logger.error("SQL generation failed: %s", e, exc_info=True)
@@ -115,18 +132,23 @@ async def ask_question(
     except sql_guard.SQLGuardError as e:
         logger.warning("SQL guard rejected: %s. Retrying...", e)
         try:
-            retry_sql, _ = await asyncio.to_thread(
-                generate_sql,
-                question=f"{question}\n\nPrevious SQL was rejected: {e}. Please fix and regenerate.",
-                table_name=table_name,
-                columns=columns,
-                use_llm=True,
+            retry_sql, _ = await asyncio.wait_for(
+                asyncio.to_thread(
+                    generate_sql,
+                    question=f"{question}\n\nPrevious SQL was rejected: {e}. Please fix and regenerate.",
+                    table_name=table_name,
+                    columns=columns,
+                    use_llm=True,
+                ),
+                timeout=llm_call_timeout,
             )
             sanitized_sql, columns_used = sql_guard.validate_sql(
                 sql=retry_sql,
                 allowed_tables=allowed_tables,
                 allowed_columns=allowed_columns,
             )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="SQL retry timed out")
         except sql_guard.SQLGuardError as e2:
             raise HTTPException(status_code=400, detail=f"SQL validation failed: {str(e2)}")
         except Exception as e2:

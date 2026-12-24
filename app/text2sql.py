@@ -119,12 +119,16 @@ def query_gemini(
     try:
         client = genai.Client(
             api_key=api_key,
-            http_options={"timeout": int(timeout_sec * 1000)},
+            http_options={
+                "timeout": int(timeout_sec * 1000),
+                "retry_options": {"attempts": 1},
+            },
         )
         interaction = client.interactions.create(
             model=model,
             input=prompt,
             store=False,
+            timeout=float(timeout_sec),
         )
         return (interaction.output_text or "").strip()
     except Exception as e:

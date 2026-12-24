@@ -87,7 +87,7 @@ class Settings(BaseSettings):
     # Gemini API (Cloud LLM)
     GEMINI_API_KEY: Optional[str] = None
     GEMINI_MODEL: str = "gemini-helium"
-    GEMINI_TIMEOUT: int = 60
+    GEMINI_TIMEOUT: int = 20
 
     @property
     def is_cloud_environment(self) -> bool:

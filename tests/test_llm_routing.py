@@ -129,12 +129,16 @@ def test_query_gemini_uses_interactions_api():
     assert out == "SELECT * FROM orders LIMIT 5;"
     fake_genai.Client.assert_called_once_with(
         api_key="test-key",
-        http_options={"timeout": 30000},
+        http_options={
+            "timeout": 30000,
+            "retry_options": {"attempts": 1},
+        },
     )
     mock_client.interactions.create.assert_called_once_with(
         model="gemini-helium",
         input="prompt",
         store=False,
+        timeout=30.0,
     )
 
 
