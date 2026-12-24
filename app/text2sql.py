@@ -302,25 +302,22 @@ def deterministic_sql_fallback(
     return None
 
 
-def generate_sql(
+def generate_sql_with_meta(
     question: str,
     table_name: str,
     columns: List[Dict[str, Any]],
     use_llm: bool = True,
-) -> Tuple[str, bool]:
-    """Generate SQL from a natural language question.
-
-    Automatically uses local Ollama on localhost and Gemini API in cloud deployments
-    (or whichever is configured via LLM_PROVIDER).
-
-    Returns (sql, used_llm).
-    """
+) -> Tuple[str, bool, str, Optional[str]]:
+    """Generate SQL and return (sql, used_llm, provider_used, fallback_reason)."""
     column_names = [c["column_name"] for c in columns]
+    errors: List[str] = []
 
     if use_llm:
         prompt = build_catalog_prompt(table_name, columns)
         prompt = prompt.replace("{question}", question)
         providers = _get_llm_provider_order()
+        if not providers:
+            errors.append("No LLM provider configured (set GEMINI_API_KEY in cloud or run Ollama locally)")
 
         for provider in providers:
             try:
@@ -334,17 +331,44 @@ def generate_sql(
                 sql = extract_sql_from_response(response)
                 if sql and sql.upper().strip().startswith(("SELECT", "WITH")):
                     logger.info("Generated SQL using provider=%s", provider)
-                    return sql, True
+                    return sql, True, provider, None
+                errors.append(f"{provider}: returned non-SELECT output")
             except Exception as e:
+                msg = f"{provider}: {type(e).__name__}: {str(e)[:200]}"
+                errors.append(msg)
                 logger.warning("LLM provider '%s' failed, trying next fallback: %s", provider, e)
+
+    reason = "; ".join(errors) if errors else None
 
     # Deterministic fallback
     sql = deterministic_sql_fallback(question, table_name, column_names, columns_meta=columns)
     if sql:
-        return sql, False
+        return sql, False, "fallback", reason
 
     # Last resort: select all
-    return f'SELECT * FROM "{table_name}" LIMIT 100;', False
+    return f'SELECT * FROM "{table_name}" LIMIT 100;', False, "fallback", reason
+
+
+def generate_sql(
+    question: str,
+    table_name: str,
+    columns: List[Dict[str, Any]],
+    use_llm: bool = True,
+) -> Tuple[str, bool]:
+    """Generate SQL from a natural language question.
+
+    Automatically uses local Ollama on localhost and Gemini API in cloud deployments
+    (or whichever is configured via LLM_PROVIDER).
+
+    Returns (sql, used_llm).
+    """
+    sql, used_llm, _, _ = generate_sql_with_meta(
+        question=question,
+        table_name=table_name,
+        columns=columns,
+        use_llm=use_llm,
+    )
+    return sql, used_llm
 
 
 def compute_trust_score(

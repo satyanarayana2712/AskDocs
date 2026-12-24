@@ -57,6 +57,8 @@ async def health():
         "version": settings.APP_VERSION,
         "environment": "cloud" if settings.is_cloud_environment else "local",
         "llm_provider": settings.active_llm_provider,
+        "gemini_key_configured": bool(settings.GEMINI_API_KEY),
+        "gemini_model": settings.GEMINI_MODEL,
     }
 
 

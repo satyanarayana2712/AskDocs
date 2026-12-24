@@ -4,7 +4,7 @@ import decimal
 import logging
 import math
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import text
@@ -14,7 +14,7 @@ from app.config import settings
 from app.database import AsyncSessionLocal, get_db
 from app.schemas import QuestionRequest, QueryResponse
 from app.ml import sql_guard
-from app.text2sql import generate_sql, compute_trust_score
+from app.text2sql import generate_sql_with_meta, compute_trust_score
 
 logger = logging.getLogger(__name__)
 
@@ -92,11 +92,12 @@ async def ask_question(
 
     # Step 2: Generate SQL in a worker thread with a hard cap so /ask never hangs
     llm_call_timeout = max(settings.GEMINI_TIMEOUT, settings.OLLAMA_TIMEOUT if not settings.is_cloud_environment else settings.GEMINI_TIMEOUT) + 5
+    fallback_reason: Optional[str] = None
     logger.info("POST /ask table=%s provider=%s cols=%d", table_name, settings.active_llm_provider, len(columns))
     try:
-        sql, used_llm = await asyncio.wait_for(
+        sql, used_llm, provider_used, fallback_reason = await asyncio.wait_for(
             asyncio.to_thread(
-                generate_sql,
+                generate_sql_with_meta,
                 question=question,
                 table_name=table_name,
                 columns=columns,
@@ -104,10 +105,11 @@ async def ask_question(
             ),
             timeout=llm_call_timeout,
         )
-        logger.info("SQL generated (used_llm=%s): %s", used_llm, sql)
+        logger.info("SQL generated (used_llm=%s, provider=%s): %s", used_llm, provider_used, sql)
     except asyncio.TimeoutError:
-        logger.warning("LLM call exceeded %ss; using deterministic fallback", llm_call_timeout)
-        sql, used_llm = generate_sql(
+        fallback_reason = f"LLM call timed out after {llm_call_timeout}s"
+        logger.warning("%s; using deterministic fallback", fallback_reason)
+        sql, used_llm, provider_used, _ = generate_sql_with_meta(
             question=question,
             table_name=table_name,
             columns=columns,
@@ -132,9 +134,9 @@ async def ask_question(
     except sql_guard.SQLGuardError as e:
         logger.warning("SQL guard rejected: %s. Retrying...", e)
         try:
-            retry_sql, _ = await asyncio.wait_for(
+            retry_sql, used_llm, provider_used, retry_reason = await asyncio.wait_for(
                 asyncio.to_thread(
-                    generate_sql,
+                    generate_sql_with_meta,
                     question=f"{question}\n\nPrevious SQL was rejected: {e}. Please fix and regenerate.",
                     table_name=table_name,
                     columns=columns,
@@ -142,6 +144,8 @@ async def ask_question(
                 ),
                 timeout=llm_call_timeout,
             )
+            if retry_reason:
+                fallback_reason = retry_reason
             sanitized_sql, columns_used = sql_guard.validate_sql(
                 sql=retry_sql,
                 allowed_tables=allowed_tables,
@@ -179,6 +183,9 @@ async def ask_question(
     # Step 5: Compute trust score
     trust_score, trust_level, warnings = compute_trust_score(columns_used, columns)
 
+    if not used_llm and fallback_reason:
+        warnings.append(f"Used deterministic fallback because LLM failed ({fallback_reason})")
+
     # Step 6: Add warnings for null rates
     for col in columns_used:
         for catalog_col in columns:
@@ -195,4 +202,6 @@ async def ask_question(
         trust_level=trust_level,
         warnings=warnings,
         columns_used=columns_used,
+        llm_used=used_llm,
+        llm_provider=provider_used,
     )

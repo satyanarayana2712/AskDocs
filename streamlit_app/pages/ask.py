@@ -87,6 +87,9 @@ def show():
 
                     # SQL
                     st.subheader("🧾 Generated SQL")
+                    provider = result.get("llm_provider")
+                    if provider:
+                        st.caption(f"SQL generator: **{provider.upper()}**" + (" (AI)" if result.get("llm_used") else " (fallback)"))
                     st.code(result.get("sql", ""), language="sql")
 
                     # Answer table

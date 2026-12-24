@@ -100,6 +100,8 @@ class QueryResponse(BaseModel):
     trust_level: str  # "high", "medium", "low"
     warnings: List[str] = Field(default_factory=list)
     columns_used: List[str] = Field(default_factory=list)
+    llm_used: bool = False
+    llm_provider: Optional[str] = None
 
 
 # --- Tables Listing ---
