@@ -80,7 +80,8 @@ def show():
 
                         st.session_state["last_batch"] = result
                     else:
-                        st.error(f"Ingestion failed: {response.text}")
+                        body = response.text.strip() or "(empty response body — backend may be restarting or out of memory)"
+                        st.error(f"Ingestion failed (HTTP {response.status_code}): {body}")
 
                 except Exception as e:
                     st.error(f"Error: {str(e)}")

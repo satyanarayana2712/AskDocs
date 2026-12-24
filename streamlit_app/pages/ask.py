@@ -112,7 +112,8 @@ def show():
                     if columns_used:
                         st.caption(f"Columns used: {', '.join(columns_used)}")
                 else:
-                    st.error(f"Query failed: {response.text}")
+                    body = response.text.strip() or "(empty response body — backend may be restarting or out of memory)"
+                    st.error(f"Query failed (HTTP {response.status_code}): {body}")
 
             except Exception as e:
                 st.error(f"Error: {str(e)}")

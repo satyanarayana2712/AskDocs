@@ -1,4 +1,5 @@
 """Ask route - handles text-to-SQL queries."""
+import asyncio
 import decimal
 import logging
 import math
@@ -10,7 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.database import get_db
+from app.database import AsyncSessionLocal, get_db
 from app.schemas import QuestionRequest, QueryResponse
 from app.ml import sql_guard
 from app.text2sql import generate_sql, compute_trust_score
@@ -86,16 +87,17 @@ async def ask_question(
     if not columns:
         raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found")
 
-    # Step 2: Generate SQL
+    # Step 2: Generate SQL in a worker thread so the async event loop (and /health) stay responsive
     try:
-        sql, used_llm = generate_sql(
+        sql, used_llm = await asyncio.to_thread(
+            generate_sql,
             question=question,
             table_name=table_name,
             columns=columns,
             use_llm=True,
         )
     except Exception as e:
-        logger.error("SQL generation failed: %s", e)
+        logger.error("SQL generation failed: %s", e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"SQL generation failed: {str(e)}")
 
     # Step 3: Validate SQL with guard
@@ -113,7 +115,8 @@ async def ask_question(
     except sql_guard.SQLGuardError as e:
         logger.warning("SQL guard rejected: %s. Retrying...", e)
         try:
-            retry_sql, _ = generate_sql(
+            retry_sql, _ = await asyncio.to_thread(
+                generate_sql,
                 question=f"{question}\n\nPrevious SQL was rejected: {e}. Please fix and regenerate.",
                 table_name=table_name,
                 columns=columns,
@@ -129,21 +132,23 @@ async def ask_question(
         except Exception as e2:
             raise HTTPException(status_code=500, detail=f"SQL retry failed: {str(e2)}")
 
-    # Step 4: Execute on read-only transaction with statement timeout
+    # Step 4: Execute in a fresh read-only transaction (SET TRANSACTION READ ONLY must be first)
     try:
         timeout_ms = int(settings.QUERY_TIMEOUT) * 1000
-        await session.execute(text("SET LOCAL TRANSACTION READ ONLY"))
-        await session.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
-        result = await session.execute(text(sanitized_sql))
-        rows = result.fetchall()
-        column_keys = list(result.keys())
+        async with AsyncSessionLocal() as ro_session:
+            async with ro_session.begin():
+                await ro_session.execute(text("SET LOCAL TRANSACTION READ ONLY"))
+                await ro_session.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
+                result = await ro_session.execute(text(sanitized_sql))
+                rows = result.fetchall()
+                column_keys = list(result.keys())
 
         answer = [
             {key: _serialize_cell(val) for key, val in zip(column_keys, row)}
             for row in rows
         ]
     except Exception as e:
-        logger.error("Query execution failed: %s", e)
+        logger.error("Query execution failed: %s", e, exc_info=True)
         raise HTTPException(
             status_code=400,
             detail=f"Query execution failed: {str(e)}",

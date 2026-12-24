@@ -1,4 +1,5 @@
 """AskDoc FastAPI application."""
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -8,6 +9,11 @@ from app.config import settings
 from app.database import close_db, init_db
 from app.routes import ingest as ingest_router
 from app.routes import ask as ask_router
+
+logging.basicConfig(
+    level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 
 
 @asynccontextmanager
