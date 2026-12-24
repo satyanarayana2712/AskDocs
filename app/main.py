@@ -27,11 +27,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware for Streamlit frontend
+# CORS middleware for Streamlit frontend (local & Streamlit Cloud)
+cors_origins = settings.cors_origins_list
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=cors_origins,
+    allow_credentials="*" not in cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -44,7 +45,13 @@ app.include_router(ask_router.router, prefix="/ask", tags=["Query"])
 @app.get("/health", tags=["Health"])
 async def health():
     """Health check endpoint."""
-    return {"status": "healthy", "service": settings.APP_NAME, "version": settings.APP_VERSION}
+    return {
+        "status": "healthy",
+        "service": settings.APP_NAME,
+        "version": settings.APP_VERSION,
+        "environment": "cloud" if settings.is_cloud_environment else "local",
+        "llm_provider": settings.active_llm_provider,
+    }
 
 
 @app.get("/", tags=["Health"])

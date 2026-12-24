@@ -1,5 +1,4 @@
 """Streamlit page: Data Ingestion & Quality Dashboard."""
-import os
 import streamlit as st
 import pandas as pd
 import requests
@@ -7,7 +6,9 @@ import plotly.express as px
 import plotly.graph_objects as go
 from datetime import datetime
 
-API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+from streamlit_app.config import get_api_base
+
+API_BASE = get_api_base()
 
 
 def show():

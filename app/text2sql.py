@@ -66,9 +66,9 @@ def query_ollama(
     prompt: str,
     model: str = None,
     base_url: str = None,
-    timeout: int = 60,
+    timeout: int = None,
 ) -> str:
-    """Send a prompt to Ollama and return the response text."""
+    """Send a prompt to local Ollama and return the response text."""
     try:
         import ollama
     except ImportError:
@@ -77,9 +77,10 @@ def query_ollama(
 
     model = model or settings.OLLAMA_MODEL
     base_url = base_url or settings.OLLAMA_BASE_URL
+    timeout = timeout or settings.OLLAMA_TIMEOUT
 
     try:
-        client = ollama.Client(host=base_url)
+        client = ollama.Client(host=base_url, timeout=timeout)
         response = client.generate(
             model=model,
             prompt=prompt,
@@ -93,6 +94,60 @@ def query_ollama(
     except Exception as e:
         logger.error("Ollama request failed: %s", e)
         raise
+
+
+def query_gemini(
+    prompt: str,
+    model: str = None,
+    api_key: str = None,
+    timeout: int = None,
+) -> str:
+    """Send a prompt to the Gemini API (google-genai Interactions API)."""
+    api_key = api_key or settings.GEMINI_API_KEY
+    if not api_key:
+        raise ValueError("GEMINI_API_KEY is not configured")
+
+    try:
+        from google import genai
+    except ImportError:
+        logger.error("google-genai package not installed")
+        raise
+
+    model = model or settings.GEMINI_MODEL
+    timeout_sec = timeout or settings.GEMINI_TIMEOUT
+
+    try:
+        client = genai.Client(
+            api_key=api_key,
+            http_options={"timeout": int(timeout_sec * 1000)},
+        )
+        interaction = client.interactions.create(
+            model=model,
+            input=prompt,
+            store=False,
+        )
+        return (interaction.output_text or "").strip()
+    except Exception as e:
+        logger.error("Gemini API request failed: %s", e)
+        raise
+
+
+def _get_llm_provider_order() -> List[str]:
+    """Return ordered list of LLM providers to try based on runtime environment."""
+    explicit = settings.LLM_PROVIDER.strip().lower()
+    if explicit == "ollama":
+        return ["ollama"]
+    if explicit == "gemini":
+        return ["gemini"] if settings.GEMINI_API_KEY else []
+
+    # Auto mode: cloud -> Gemini; localhost -> Ollama (with optional Gemini fallback)
+    if settings.active_llm_provider == "gemini":
+        return ["gemini"] if settings.GEMINI_API_KEY else []
+
+    providers = ["ollama"]
+    if settings.GEMINI_API_KEY:
+        providers.append("gemini")
+    return providers
 
 
 def extract_sql_from_response(response: str) -> str:
@@ -251,23 +306,33 @@ def generate_sql(
 ) -> Tuple[str, bool]:
     """Generate SQL from a natural language question.
 
+    Automatically uses local Ollama on localhost and Gemini API in cloud deployments
+    (or whichever is configured via LLM_PROVIDER).
+
     Returns (sql, used_llm).
     """
     column_names = [c["column_name"] for c in columns]
 
-    # Try LLM first if enabled
     if use_llm:
-        try:
-            prompt = build_catalog_prompt(table_name, columns)
-            prompt = prompt.replace("{question}", question)
-            response = query_ollama(prompt)
-            sql = extract_sql_from_response(response)
+        prompt = build_catalog_prompt(table_name, columns)
+        prompt = prompt.replace("{question}", question)
+        providers = _get_llm_provider_order()
 
-            # Basic validation: must start with SELECT or WITH
-            if sql and sql.upper().strip().startswith(("SELECT", "WITH")):
-                return sql, True
-        except Exception as e:
-            logger.warning("LLM generation failed, falling back: %s", e)
+        for provider in providers:
+            try:
+                if provider == "ollama":
+                    response = query_ollama(prompt)
+                elif provider == "gemini":
+                    response = query_gemini(prompt)
+                else:
+                    continue
+
+                sql = extract_sql_from_response(response)
+                if sql and sql.upper().strip().startswith(("SELECT", "WITH")):
+                    logger.info("Generated SQL using provider=%s", provider)
+                    return sql, True
+            except Exception as e:
+                logger.warning("LLM provider '%s' failed, trying next fallback: %s", provider, e)
 
     # Deterministic fallback
     sql = deterministic_sql_fallback(question, table_name, column_names, columns_meta=columns)

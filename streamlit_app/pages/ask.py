@@ -1,10 +1,11 @@
 """Streamlit page: Ask (Text-to-SQL Query)."""
-import os
 import streamlit as st
 import pandas as pd
 import requests
 
-API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+from streamlit_app.config import get_api_base
+
+API_BASE = get_api_base()
 
 def show():
     st.title("🤖 AskDoc — Natural Language Query")

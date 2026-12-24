@@ -1,8 +1,9 @@
 """Application configuration using Pydantic Settings."""
+import os
 from functools import lru_cache
 from typing import List, Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,28 +23,99 @@ class Settings(BaseSettings):
     DEBUG: bool = True
     HOST: str = "0.0.0.0"
     PORT: int = 8000
+    CORS_ORIGINS: str = "*"  # Comma-separated origins, e.g. "https://myapp.streamlit.app"
 
-    # Database
+    # Database (Render / cloud providers supply DATABASE_URL; localhost uses POSTGRES_*)
+    DATABASE_URL: Optional[str] = None
     POSTGRES_SERVER: str = "localhost"
     POSTGRES_PORT: int = 5432
     POSTGRES_USER: str = "postgres"
     POSTGRES_PASSWORD: str = "postgres"
     POSTGRES_DB: str = "askdoc"
 
+    def _normalized_db_url(self) -> str:
+        if self.DATABASE_URL:
+            url = self.DATABASE_URL.strip()
+            if url.startswith("postgres://"):
+                url = "postgresql://" + url[len("postgres://") :]
+            elif url.startswith("postgresql+asyncpg://"):
+                url = "postgresql://" + url[len("postgresql+asyncpg://") :]
+            elif url.startswith("postgresql+psycopg2://"):
+                url = "postgresql://" + url[len("postgresql+psycopg2://") :]
+            return url
+        return (
+            f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
+            f"@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        )
+
     @property
     def DATABASE_URL_SYNC(self) -> str:
-        return f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        return self._normalized_db_url()
 
     @property
     def DATABASE_URL_ASYNC(self) -> str:
-        return f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
+        raw = self._normalized_db_url()
+        parsed = urlparse(raw)
+        # asyncpg expects ?ssl=... instead of psycopg2's ?sslmode=...
+        query_items = []
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True):
+            if k == "sslmode":
+                query_items.append(("ssl", v))
+            else:
+                query_items.append((k, v))
+        rebuilt = parsed._replace(
+            scheme="postgresql+asyncpg",
+            query=urlencode(query_items),
+        )
+        return urlunparse(rebuilt)
+
+    @property
+    def cors_origins_list(self) -> List[str]:
+        origins = [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        return origins or ["*"]
 
     DB_ECHO: bool = False
 
-    # Ollama
+    # LLM routing: "auto" (localhost -> Ollama, cloud -> Gemini), "ollama", or "gemini"
+    LLM_PROVIDER: str = "auto"
+
+    # Ollama (Local LLM)
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "gemma4:latest"
     OLLAMA_TIMEOUT: int = 60
+
+    # Gemini API (Cloud LLM)
+    GEMINI_API_KEY: Optional[str] = None
+    GEMINI_MODEL: str = "gemini-helium"
+    GEMINI_TIMEOUT: int = 60
+
+    @property
+    def is_cloud_environment(self) -> bool:
+        """Return True when running on a cloud host rather than a local machine."""
+        cloud_markers = (
+            "RENDER",
+            "RAILWAY_ENVIRONMENT",
+            "FLY_APP_NAME",
+            "DYNO",
+            "K_SERVICE",
+            "STREAMLIT_SHARING_MODE",
+        )
+        if any(os.getenv(var) for var in cloud_markers):
+            return True
+
+        ollama_host = (urlparse(self.OLLAMA_BASE_URL).hostname or "").lower()
+        local_hosts = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal", "ollama"}
+        return bool(ollama_host and ollama_host not in local_hosts)
+
+    @property
+    def active_llm_provider(self) -> str:
+        """Resolve which LLM provider should be tried first."""
+        explicit = self.LLM_PROVIDER.strip().lower()
+        if explicit in ("ollama", "gemini"):
+            return explicit
+        if self.is_cloud_environment:
+            return "gemini" if self.GEMINI_API_KEY else "ollama"
+        return "ollama"
 
     # SQL Generation
     SQL_MAX_RETRIES: int = 1
