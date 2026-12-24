@@ -142,6 +142,35 @@ def test_query_gemini_uses_interactions_api():
     )
 
 
+def test_query_gemini_falls_back_across_models_on_503():
+    """When primary model returns 503, query_gemini should automatically try fallback models."""
+    mock_ok = MagicMock()
+    mock_ok.output_text = "SELECT customer_id FROM telco_customer_churn LIMIT 10;"
+
+    mock_client = MagicMock()
+    mock_client.interactions.create.side_effect = [
+        RuntimeError("503 service_unavailable"),
+        mock_ok,
+    ]
+    fake_genai = types.SimpleNamespace(Client=MagicMock(return_value=mock_client))
+    fake_google = types.SimpleNamespace(genai=fake_genai)
+
+    cfg = Settings(
+        _env_file=None,
+        GEMINI_API_KEY="test-key",
+        GEMINI_MODEL="gemini-3.5-flash-lite",
+        GEMINI_FALLBACK_MODELS="gemini-3.1-flash-lite,gemini-4-hydrogen",
+        GEMINI_TIMEOUT=20,
+    )
+    with patch.object(text2sql, "settings", cfg), \
+         patch.dict(sys.modules, {"google": fake_google, "google.genai": fake_genai}):
+        out = text2sql.query_gemini("prompt")
+
+    assert out == "SELECT customer_id FROM telco_customer_churn LIMIT 10;"
+    called_models = [c.kwargs["model"] for c in mock_client.interactions.create.call_args_list]
+    assert called_models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+
+
 def test_streamlit_get_api_base_strips_slash(monkeypatch):
     """get_api_base should prefer env var when no secret is set and trim trailing slash."""
     monkeypatch.setenv("API_BASE", "https://askdoc-api.onrender.com/")

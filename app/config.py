@@ -86,8 +86,19 @@ class Settings(BaseSettings):
 
     # Gemini API (Cloud LLM)
     GEMINI_API_KEY: Optional[str] = None
-    GEMINI_MODEL: str = "gemini-helium"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_FALLBACK_MODELS: str = "gemini-3.1-flash-lite,gemini-4-hydrogen"
     GEMINI_TIMEOUT: int = 20
+
+    @property
+    def gemini_model_chain(self) -> List[str]:
+        """Ordered unique list of Gemini models to try (primary + fallbacks)."""
+        models = [self.GEMINI_MODEL.strip()]
+        for m in self.GEMINI_FALLBACK_MODELS.split(","):
+            m = m.strip()
+            if m and m not in models:
+                models.append(m)
+        return [m for m in models if m]
 
     @property
     def is_cloud_environment(self) -> bool:

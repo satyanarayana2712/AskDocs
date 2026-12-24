@@ -113,27 +113,38 @@ def query_gemini(
         logger.error("google-genai package not installed")
         raise
 
-    model = model or settings.GEMINI_MODEL
+    model_candidates = [model] if model else settings.gemini_model_chain
     timeout_sec = timeout or settings.GEMINI_TIMEOUT
 
-    try:
-        client = genai.Client(
-            api_key=api_key,
-            http_options={
-                "timeout": int(timeout_sec * 1000),
-                "retry_options": {"attempts": 1},
-            },
-        )
-        interaction = client.interactions.create(
-            model=model,
-            input=prompt,
-            store=False,
-            timeout=float(timeout_sec),
-        )
-        return (interaction.output_text or "").strip()
-    except Exception as e:
-        logger.error("Gemini API request failed: %s", e)
-        raise
+    client = genai.Client(
+        api_key=api_key,
+        http_options={
+            "timeout": int(timeout_sec * 1000),
+            "retry_options": {"attempts": 1},
+        },
+    )
+
+    last_error: Optional[Exception] = None
+    for candidate_model in model_candidates:
+        try:
+            interaction = client.interactions.create(
+                model=candidate_model,
+                input=prompt,
+                store=False,
+                timeout=float(timeout_sec),
+            )
+            text = (interaction.output_text or "").strip()
+            if text:
+                logger.info("Gemini responded using model=%s", candidate_model)
+                return text
+        except Exception as e:
+            last_error = e
+            logger.warning("Gemini model '%s' failed: %s", candidate_model, e)
+
+    if last_error is not None:
+        logger.error("All Gemini models failed: %s", last_error)
+        raise last_error
+    return ""
 
 
 def _get_llm_provider_order() -> List[str]:
